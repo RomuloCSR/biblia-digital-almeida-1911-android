@@ -9,6 +9,10 @@ curl -fsSL https://github.com/RomuloCSR/biblia-digital-almeida-1911-android/arch
 unzip -qo biblia.zip
 cp -rf biblia-digital-almeida-1911-android-main/* "$DEST/"
 rm -rf biblia-digital-almeida-1911-android-main biblia.zip "$DEST/motor.biblia.o"
+# 28/11/2026: o código-fonte passou a se chamar terminal.c (+ pasta kernel/).
+# Remove o motor.biblia.c antigo deixado por instalações anteriores, para não
+# ficar uma fonte desatualizada ao lado da nova.
+rm -f "$DEST/motor.biblia.c"
 chmod +x "$DEST/motor.biblia"
 grep -q "alias biblia=" ~/.bashrc 2>/dev/null || echo "alias biblia='cd \"$DEST\" && ./motor.biblia'" >> ~/.bashrc
 mkdir -p "$HOME/.termux/task"

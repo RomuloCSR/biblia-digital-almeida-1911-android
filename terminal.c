@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <signal.h>
+#include <errno.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 
@@ -34,10 +35,17 @@
 /* -----------------------------------------------------------------------------
  * 0. REDIMENSIONAMENTO DA TELA (SIGWINCH)
  *    O que faz: quando o celular gira (retrato/paisagem) ou a fonte muda, o
- *    Termux envia SIGWINCH; o manipulador marca a tela para redesenho.
- *    Por quê: o layout é calculado pela largura atual do terminal.
- *    Data: mantido na conversão para o kernel em 28/11/2026.
- *    Fonte: motor.biblia.c original deste repositório (commit c02b4f0).
+ *    Termux envia SIGWINCH; o manipulador só marca a flag redesenhar_tela.
+ *    A leitura do teclado (ler_linha_entrada, seção 2) é interrompida pelo
+ *    sinal (EINTR, sem SA_RESTART), vê a flag e a tela atual (menu, lista de
+ *    livros ou página do capítulo) é desenhada de novo na nova largura.
+ *    Por quê: o layout é calculado pela largura atual do terminal; antes a
+ *    flag era marcada mas nunca lida, e a tela só mudava após o próximo ENTER.
+ *    O manipulador não chama mais signal(): no Android e no Linux, signal()
+ *    reinstala o sinal COM SA_RESTART, e a leitura não seria interrompida.
+ *    Data: redesenho imediato implementado em 28/11/2026.
+ *    Fonte: motor.biblia.c original deste repositório (commit c02b4f0) +
+ *    revisão do código de 28/11/2026.
  * ----------------------------------------------------------------------------- */
 
 // Variaveis globais para controle de redimensionamento
@@ -45,22 +53,11 @@ volatile sig_atomic_t redesenhar_tela = 0;
 int LARGURA_PAGINA_ATUAL;
 int LINHAS_POR_PAGINA_ATUAL;
 
-// Manipulador de sinal para redimensionamento de janela (SIGWINCH)
+// Manipulador de sinal para redimensionamento de janela (SIGWINCH):
+// apenas marca a flag (seguro dentro de um manipulador de sinal)
 void sigwinch_handler(int signum) {
     (void)signum;
-    struct winsize w;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0) {
-        // Atualiza as variaveis globais com as novas dimensoes
-        // Usaremos nomes ligeiramente diferentes internamente para clareza
-        // Mas vamos assumir que o codigo principal usa LARGURA_PAGINA, etc.
-        // Para este patch simples, vamos apenas setar uma flag de refresh.
-        // O motor principal ja calcula a largura dinamicamente na maioria dos casos.
-        redesenhar_tela = 1;
-        // Opcional: Se o seu motor nao recalcular dinamicamente, voce teria que atualizar as globais aqui.
-        // Como boa pratica, vamos assumir que ele recalcula no loop.
-    }
-    // Garante que o sinal nao seja ignorado e o padrao seja restaurado
-    signal(SIGWINCH, sigwinch_handler);
+    redesenhar_tela = 1;
 }
 #include <string.h>
 #include <stdlib.h>
@@ -119,10 +116,40 @@ void limpar_buffer_entrada(void) {
  while ((c = getchar()) != '\n' && c != EOF);
 }
 
-/* Lê um número inteiro de forma segura no Termux (evita loop em EOF e limpa o \n) */
+/* Lê uma linha do teclado e percebe o giro da tela (28/11/2026).
+ * Retorna: 1 = linha lida | 0 = tela redimensionada (redesenhar e ler de novo)
+ *          -1 = EOF / entrada fechada.
+ * Por quê: sem SA_RESTART, o SIGWINCH interrompe o fgets com EINTR; aqui a
+ * flag é limpa e quem chamou redesenha a tela atual antes de esperar de novo.
+ * A flag também é vista antes de ler, caso o giro ocorra durante o desenho. */
+int ler_linha_entrada(char *buf, int tam) {
+ for (;;) {
+ if (redesenhar_tela) {
+ redesenhar_tela = 0;
+ return 0;
+ }
+ errno = 0;
+ if (fgets(buf, tam, stdin) != NULL) {
+ return 1;
+ }
+ if (errno == EINTR && !feof(stdin)) {
+ clearerr(stdin); /* leitura interrompida pelo sinal: tenta de novo */
+ continue;
+ }
+ return -1;
+ }
+}
+
+/* Lê um número inteiro de forma segura no Termux (evita loop em EOF e limpa o \n).
+ * Retorna: 1 = número lido | 0 = texto ou só ENTER | -1 = EOF
+ *          2 = tela redimensionada (quem chamou redesenha e lê de novo). */
 int ler_inteiro_seguro(int *destino) {
  char linha[64];
- if (fgets(linha, sizeof(linha), stdin) == NULL) {
+ int st = ler_linha_entrada(linha, sizeof(linha));
+ if (st == 0) {
+ return 2; /* tela girou: redesenhar */
+ }
+ if (st < 0) {
  return -1; /* EOF / entrada fechada */
  }
  char *fim;
@@ -195,15 +222,27 @@ void imprimir_separador(int largura_pagina, char simbolo) {
  printf("%s\n", COR_RESET);
 }
 
-void pausar_tela(void) {
+/* Mostra "[Pressione ENTER...]" e espera. Retorna 0 se a tela girou antes do
+ * ENTER (o fim do capítulo usa isso para redesenhar a última página). */
+int pausar_tela_ou_redimensionar(void) {
  int margem = calcular_margem_esquerda(LARGURA_PAGINA);
  printf("\n");
  imprimir_espacos(margem);
  printf("%s[Pressione ENTER para voltar ao menu...]%s", COR_DIM, COR_RESET);
  fflush(stdout);
  char tmp[32];
- if (fgets(tmp, sizeof(tmp), stdin) == NULL) {
+ return ler_linha_entrada(tmp, sizeof(tmp));
+}
+
+/* Pausa simples (mensagens de opção inválida): se a tela girar, continua
+ * esperando o ENTER; o menu seguinte já sai na nova largura. */
+void pausar_tela(void) {
+ char tmp[32];
+ if (pausar_tela_ou_redimensionar() != 0) {
  return;
+ }
+ while (ler_linha_entrada(tmp, sizeof(tmp)) == 0) {
+ /* outro giro: segue esperando */
  }
 }
 
@@ -253,7 +292,8 @@ void imprimir_coluna(int numero, const char *texto) {
  *    palavra na largura da página.
  *    Por quê: leitura confortável em qualquer posição do celular.
  *    Data: 28/11/2026 - o texto de cada linha passa pelo kernel (bk_verso);
- *    se o kernel recusar a linha (erro), ela é ignorada.
+ *    se o kernel recusar a linha (erro), ela é ignorada. Também em
+ *    28/11/2026: ao girar a tela, a página atual é redesenhada na hora.
  *    Fonte: motor.biblia.c original deste repositório + kernel/ (bk_verso).
  * ----------------------------------------------------------------------------- */
 
@@ -268,8 +308,11 @@ FILE *abrir_arquivo_capitulo(const char *pasta_livro, int capitulo, char *caminh
  return f;
 }
 
-/* Retorna: 1 = continuar | 0 = voltar ('0') | 2 = reimprimir capítulo inteiro ('T') */
-int verificar_pausa_pagina(int *linhas_na_pagina, int *modo_continuo, const char *nome_livro, int capitulo) {
+/* Retorna: 1 = continuar | 0 = voltar ('0') | 2 = reimprimir capítulo inteiro ('T')
+ *          3 = tela girou: redesenhar a página atual | 4 = ENTER: próxima página
+ * (28/11/2026: o cabeçalho da nova página passou a ser desenhado em
+ * ler_capitulo, que guarda onde cada página começa para poder redesenhá-la.) */
+int verificar_pausa_pagina(int *linhas_na_pagina, int *modo_continuo) {
  if (*modo_continuo) return 1;
 
  int cols = 80, rows = 24;
@@ -285,7 +328,11 @@ int verificar_pausa_pagina(int *linhas_na_pagina, int *modo_continuo, const char
  fflush(stdout);
 
  char resp[32];
- if (fgets(resp, sizeof(resp), stdin) == NULL) {
+ int st = ler_linha_entrada(resp, sizeof(resp));
+ if (st == 0) {
+ return 3; /* tela girou: redesenhar esta página na nova largura */
+ }
+ if (st < 0) {
  return 0;
  }
  if (resp[0] == '0') {
@@ -295,17 +342,7 @@ int verificar_pausa_pagina(int *linhas_na_pagina, int *modo_continuo, const char
  *modo_continuo = 1;
  return 2;
  }
-
- system("clear");
- char cabecalho[160];
- snprintf(cabecalho, sizeof(cabecalho), "%s — Capítulo %d (continuação)", nome_livro, capitulo);
- imprimir_separador(LARGURA_PAGINA, '=');
- printf("%s", COR_TITULO);
- imprimir_linha_centralizada(cabecalho, LARGURA_PAGINA);
- printf("%s", COR_RESET);
- imprimir_separador(LARGURA_PAGINA, '=');
- printf("\n");
- *linhas_na_pagina = 4;
+ return 4; /* ENTER: ler_capitulo limpa a tela e abre a próxima página */
  }
  return 1;
 }
@@ -361,7 +398,9 @@ void imprimir_subtitulo_formatado(const char *texto, int *linhas_impressas) {
  (*linhas_impressas) += 2;
 }
 
-/* Retorna 1 se leu até o fim (pede ENTER no final), ou 0 se usuário apertou '0' (volta direto) */
+/* Retorna 1 se o arquivo não foi encontrado (main pede ENTER), ou 0 nos demais
+ * casos: o usuário apertou '0' ou leu até o fim (o ENTER final agora é pedido
+ * aqui, para que o giro da tela nesse momento redesenhe a última página). */
 int ler_capitulo(const char *nome_livro, const char *pasta_livro, int capitulo) {
  char caminho_ficheiro[200];
  FILE *ficheiro = abrir_arquivo_capitulo(pasta_livro, capitulo, caminho_ficheiro);
@@ -375,13 +414,19 @@ int ler_capitulo(const char *nome_livro, const char *pasta_livro, int capitulo) 
  }
 
  int modo_continuo = 0;
+ /* Redesenho ao girar a tela (28/11/2026): guarda onde a página atual começa
+  * no arquivo; ao girar, volta para lá e desenha a mesma página de novo. */
+ long inicio_pagina = 0;
+ int continuacao = 0;
 
 reiniciar_leitura:
- rewind(ficheiro);
+ fseek(ficheiro, inicio_pagina, SEEK_SET);
  system("clear");
 
  char cabecalho[160];
- snprintf(cabecalho, sizeof(cabecalho), "%s — Capítulo %d", nome_livro, capitulo);
+ snprintf(cabecalho, sizeof(cabecalho),
+ continuacao ? "%s — Capítulo %d (continuação)" : "%s — Capítulo %d",
+ nome_livro, capitulo);
 
  imprimir_separador(LARGURA_PAGINA, '=');
  printf("%s", COR_TITULO);
@@ -393,8 +438,9 @@ reiniciar_leitura:
  char linha[MAX_LINHA];
  char texto_limpo[MAX_LINHA];
  int linhas_na_pagina = 4;
+ long pos_linha = ftell(ficheiro); /* início da linha que vai ser lida */
 
- while (fgets(linha, sizeof(linha), ficheiro) != NULL) {
+ for (; fgets(linha, sizeof(linha), ficheiro) != NULL; pos_linha = ftell(ficheiro)) {
  if (strncmp(linha, "---", 3) == 0) {
  break;
  }
@@ -408,16 +454,34 @@ reiniciar_leitura:
  idx++;
  }
 
- if (linha[idx] >= '1' && linha[idx] <= '9') {
- int acao = verificar_pausa_pagina(&linhas_na_pagina, &modo_continuo, nome_livro, capitulo);
+ /* Verso (número) ou subtítulo (**texto**): antes de imprimir, vê se a
+  * página encheu e trata a resposta do usuário (28/11/2026: um só lugar
+  * para as duas linhas, com o redesenho ao girar a tela). */
+ int eh_verso = (linha[idx] >= '1' && linha[idx] <= '9');
+ int eh_subtitulo = !eh_verso && strncmp(linha, "**", 2) == 0 &&
+ linha[idx] != '\0' && linha[idx] != '\n';
+ if (eh_verso || eh_subtitulo) {
+ int acao = verificar_pausa_pagina(&linhas_na_pagina, &modo_continuo);
  if (acao == 0) {
  fclose(ficheiro);
  return 0;
  }
- if (acao == 2) {
+ if (acao == 2) { /* [T]: capítulo inteiro desde o início */
+ inicio_pagina = 0;
+ continuacao = 0;
  goto reiniciar_leitura;
  }
+ if (acao == 4) { /* ENTER: a próxima página começa nesta linha */
+ inicio_pagina = pos_linha;
+ continuacao = 1;
+ goto reiniciar_leitura;
+ }
+ if (acao == 3) { /* tela girou: redesenha a página atual */
+ goto reiniciar_leitura;
+ }
+ }
 
+ if (eh_verso) {
  char versiculo_num[20];
  int v_pos = 0;
 
@@ -434,16 +498,7 @@ reiniciar_leitura:
  if (bk_verso(&linha[idx], texto_limpo, sizeof(texto_limpo)) < 0) continue;
  imprimir_verso_formatado(versiculo_num, texto_limpo, &linhas_na_pagina);
  }
- else if (strncmp(linha, "**", 2) == 0 && linha[idx] != '\0' && linha[idx] != '\n') {
- int acao = verificar_pausa_pagina(&linhas_na_pagina, &modo_continuo, nome_livro, capitulo);
- if (acao == 0) {
- fclose(ficheiro);
- return 0;
- }
- if (acao == 2) {
- goto reiniciar_leitura;
- }
-
+ else if (eh_subtitulo) {
  /* Kernel: limpa o Markdown e atualiza a ortografia (linha longa demais fica de fora) */
  if (bk_verso(&linha[idx], texto_limpo, sizeof(texto_limpo)) < 0) continue;
  imprimir_subtitulo_formatado(texto_limpo, &linhas_na_pagina);
@@ -451,8 +506,13 @@ reiniciar_leitura:
  }
 
  imprimir_separador(LARGURA_PAGINA, '=');
+ /* Fim do capítulo: espera o ENTER; se a tela girar, redesenha a última
+  * página (ou o capítulo inteiro, no modo [T]) na nova largura. */
+ if (pausar_tela_ou_redimensionar() == 0) {
+ goto reiniciar_leitura;
+ }
  fclose(ficheiro);
- return 1;
+ return 0;
 }
 
 /* -----------------------------------------------------------------------------
@@ -462,10 +522,46 @@ reiniciar_leitura:
  *    Testamento (39 livros), base 39 = Novo Testamento (27 livros).
  *    O menu mostra a linha de doação espontânea via PIX; em tela estreita
  *    (retrato) ela é dividida em duas linhas para não quebrar no meio.
+ *    Ao girar a tela (SIGWINCH), o menu, a lista de livros e o pedido do
+ *    capítulo são redesenhados na hora, na nova largura.
  *    Por quê: uma única fonte para nomes, pastas e capítulos (o kernel).
  *    Data: 28/11/2026.
  *    Fonte: motor.biblia.c original deste repositório + kernel/.
  * ----------------------------------------------------------------------------- */
+
+/* Desenha a lista de livros (AT ou NT) e o pedido "Escolha um livro".
+ * Separado do main em 28/11/2026 para ser redesenhado quando a tela gira. */
+void desenhar_lista_livros(int opcao_principal, int base, int total_livros) {
+ int margem = calcular_margem_esquerda(LARGURA_PAGINA);
+
+ system("clear");
+ imprimir_separador(LARGURA_PAGINA, '=');
+ printf("%s", COR_TITULO);
+ imprimir_linha_centralizada((opcao_principal == 1) ? "ANTIGO TESTAMENTO" : "NOVO TESTAMENTO", LARGURA_PAGINA);
+ printf("%s", COR_RESET);
+ imprimir_separador(LARGURA_PAGINA, '=');
+ printf("\n");
+
+ int cols_grade = (LARGURA_PAGINA >= 72) ? 3 : ((LARGURA_PAGINA >= 46) ? 2 : 1);
+ for (int i = 0; i < total_livros; i++) {
+   if (i % cols_grade == 0) {
+     imprimir_espacos(margem);
+   }
+   imprimir_coluna(i + 1, bk_livro_nome(base + i));
+   if ((i + 1) % cols_grade == 0) {
+     printf("\n");
+   }
+ }
+
+ if (total_livros % cols_grade != 0) {
+   printf("\n");
+ }
+
+ printf("\n");
+ imprimir_espacos(margem); printf(" 0 - Voltar\n");
+ imprimir_espacos(margem); printf(" Escolha um livro: ");
+ fflush(stdout);
+}
 
 int main(void) {
     // REGISTRA O MANIPULADOR DE SINAL PARA REDIMENSIONAMENTO (SIGWINCH)
@@ -473,7 +569,9 @@ int main(void) {
     memset(&sa_winch, 0, sizeof(sa_winch));
     sa_winch.sa_handler = sigwinch_handler;
     sigemptyset(&sa_winch.sa_mask);
-    sa_winch.sa_flags = SA_RESTART; // Reinicia chamadas de sistema interrompidas
+    // Sem SA_RESTART (28/11/2026): o sinal interrompe a leitura do teclado
+    // (EINTR) para que a tela atual seja redesenhada na hora; veja a seção 0
+    sa_winch.sa_flags = 0;
     if (sigaction(SIGWINCH, &sa_winch, NULL) == -1) {
         perror("Erro ao registrar SIGWINCH");
     }
@@ -524,7 +622,7 @@ int main(void) {
  if (status_menu == -1) {
  break; /* Evita loop infinito caso stdin seja fechado no Termux */
  }
- if (status_menu == 0) {
+ if (status_menu == 0 || status_menu == 2) { /* 2 = tela girou: redesenha o menu */
  opcao_principal = 0;
  continue;
  }
@@ -534,60 +632,51 @@ int main(void) {
  int base = (opcao_principal == 1) ? 0 : 39;
  int total_livros = (opcao_principal == 1) ? 39 : 27;
 
- system("clear");
- imprimir_separador(LARGURA_PAGINA, '=');
- printf("%s", COR_TITULO);
- imprimir_linha_centralizada((opcao_principal == 1) ? "ANTIGO TESTAMENTO" : "NOVO TESTAMENTO", LARGURA_PAGINA);
- printf("%s", COR_RESET);
- imprimir_separador(LARGURA_PAGINA, '=');
- printf("\n");
+ desenhar_lista_livros(opcao_principal, base, total_livros);
 
- int cols_grade = (LARGURA_PAGINA >= 72) ? 3 : ((LARGURA_PAGINA >= 46) ? 2 : 1);
- for (int i = 0; i < total_livros; i++) {
-   if (i % cols_grade == 0) {
-     imprimir_espacos(margem);
-   }
-   imprimir_coluna(i + 1, bk_livro_nome(base + i));
-   if ((i + 1) % cols_grade == 0) {
-     printf("\n");
-   }
+ int status_livro;
+ while ((status_livro = ler_inteiro_seguro(&opcao_livro)) == 2) {
+ desenhar_lista_livros(opcao_principal, base, total_livros); /* tela girou */
  }
-
- if (total_livros % cols_grade != 0) {
-   printf("\n");
- }
-
- printf("\n");
- imprimir_espacos(margem); printf(" 0 - Voltar\n");
- imprimir_espacos(margem); printf(" Escolha um livro: ");
- fflush(stdout);
-
- int status_livro = ler_inteiro_seguro(&opcao_livro);
  if (status_livro == -1) {
  break;
  }
  if (status_livro == 0) {
  continue;
  }
+ margem = calcular_margem_esquerda(LARGURA_PAGINA); /* largura pode ter mudado */
 
  if (opcao_livro >= 1 && opcao_livro <= total_livros) {
  int total_do_livro = bk_livro_capitulos(base + opcao_livro - 1);
 
+ int status_cap;
+ for (;;) {
  printf("\n");
  imprimir_espacos(margem);
  printf("%s selecionado. Digite o capítulo (1 a %d): ",
  bk_livro_nome(base + opcao_livro - 1), total_do_livro);
  fflush(stdout);
 
- int status_cap = ler_inteiro_seguro(&opcao_capitulo);
+ status_cap = ler_inteiro_seguro(&opcao_capitulo);
+ if (status_cap != 2) {
+ break;
+ }
+ /* Tela girou: redesenha a lista, mostra o livro já escolhido e pede
+  * o capítulo de novo na nova largura (28/11/2026). */
+ desenhar_lista_livros(opcao_principal, base, total_livros);
+ printf("%d\n", opcao_livro);
+ margem = calcular_margem_esquerda(LARGURA_PAGINA);
+ }
  if (status_cap == -1) {
  break;
  }
 
  if (status_cap == 1 &&
  opcao_capitulo >= 1 && opcao_capitulo <= total_do_livro) {
- int leu_ate_o_fim = ler_capitulo(bk_livro_nome(base + opcao_livro - 1), bk_livro_pasta(base + opcao_livro - 1), opcao_capitulo);
- if (leu_ate_o_fim) {
+ /* Retorna 1 só quando o arquivo não existe; o ENTER do fim do
+  * capítulo é pedido dentro de ler_capitulo (28/11/2026). */
+ int arquivo_ausente = ler_capitulo(bk_livro_nome(base + opcao_livro - 1), bk_livro_pasta(base + opcao_livro - 1), opcao_capitulo);
+ if (arquivo_ausente) {
  pausar_tela();
  }
  } else {
