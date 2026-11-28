@@ -222,13 +222,197 @@ void imprimir_separador(int largura_pagina, char simbolo) {
  printf("%s\n", COR_RESET);
 }
 
+/* -----------------------------------------------------------------------------
+ * 2b. AJUSTE DE TEXTO À LARGURA DA TELA (tela estreita / retrato)
+ *    O que faz: antes de imprimir uma linha fixa (menu, cabeçalho, pedido,
+ *    pausa), vê se ela cabe nas colunas atuais do terminal, já contando a
+ *    margem e o espaço do cursor. Se não cabe, usa a versão curta da linha
+ *    (com '\n' nos pontos de quebra preferidos). Uma parte que ainda não
+ *    cabe é dividida nos separadores "  |  " e, por fim, entre palavras.
+ *    Nunca corta no meio de uma palavra ou de um item como "[0] Voltar:".
+ *    As funções devolvem quantas linhas usaram, para a contagem de linhas
+ *    da página continuar certa (a página não passa da altura da tela).
+ *    Por quê: no teste do dono num celular Moto (Termux em retrato, cerca de
+ *    56-58 colunas), a pausa da página quebrava em "[0" / "] Voltar:" e a dica
+ *    do zoom era cortada na borda direita. A largura é medida em caracteres
+ *    UTF-8 (comprimento_visivel_utf8), não em bytes.
+ *    Data: 28/11/2026.
+ *    Fonte: teste do dono no celular real + revisão das linhas fixas deste
+ *    arquivo a 40, 56 e 80 colunas (28/11/2026).
+ * ----------------------------------------------------------------------------- */
+
+#define AJUSTE_MAX_LINHAS 24
+#define AJUSTE_MAX_BYTES 512
+#define AJUSTE_SEPARADOR "  |  "
+
+typedef struct {
+ char linha[AJUSTE_MAX_LINHAS][AJUSTE_MAX_BYTES];
+ int total;
+} linhas_ajustadas;
+
+int colunas_terminal(void) {
+ int cols = 80, rows = 24;
+ obter_dimensoes_terminal(&cols, &rows);
+ return cols;
+}
+
+/* Acrescenta 'n' bytes de 'txt' à linha atual (sem passar do buffer). */
+static void ajuste_anexar(linhas_ajustadas *out, const char *txt, size_t n) {
+ if (out->total <= 0) return;
+ char *dst = out->linha[out->total - 1];
+ size_t usado = strlen(dst);
+ if (usado + n >= AJUSTE_MAX_BYTES) n = AJUSTE_MAX_BYTES - 1 - usado;
+ memcpy(dst + usado, txt, n);
+ dst[usado + n] = '\0';
+}
+
+static void ajuste_nova_linha(linhas_ajustadas *out) {
+ if (out->total < AJUSTE_MAX_LINHAS) {
+ out->linha[out->total][0] = '\0';
+ out->total++;
+ }
+}
+
+/* Largura visível (UTF-8) de 'n' bytes. */
+static int largura_trecho(const char *s, size_t n) {
+ int v = 0;
+ for (size_t i = 0; i < n; i++) {
+ if ((s[i] & 0xC0) != 0x80) v++;
+ }
+ return v;
+}
+
+/* Quebra um trecho entre palavras. 'col' é a largura já usada na linha
+ * atual; 'reserva' vale só para a última linha (cursor do pedido). */
+static void ajuste_por_palavras(linhas_ajustadas *out, const char *s, size_t n,
+ int largura, int reserva, int *col) {
+ size_t i = 0;
+ while (i < n) {
+ while (i < n && s[i] == ' ') i++;
+ if (i >= n) break;
+ size_t ini = i;
+ while (i < n && s[i] != ' ') i++;
+ int lp = largura_trecho(s + ini, i - ini);
+ size_t j = i;
+ while (j < n && s[j] == ' ') j++;
+ int extra = (j >= n) ? reserva : 0; /* última palavra: guarda o cursor */
+ if (*col > 0 && *col + 1 + lp + extra > largura) {
+ ajuste_nova_linha(out);
+ *col = 0;
+ }
+ if (*col > 0) {
+ ajuste_anexar(out, " ", 1);
+ (*col)++;
+ }
+ ajuste_anexar(out, s + ini, i - ini);
+ *col += lp;
+ }
+}
+
+/* Monta as linhas de 'texto' para caber em 'largura' colunas:
+ * 1) '\n' = quebra obrigatória (versão curta já dividida);
+ * 2) dentro de uma parte, junta os itens separados por "  |  " enquanto
+ *    couberem; o separador nunca fica no fim nem no começo de uma linha;
+ * 3) item maior que a largura: quebra entre palavras. */
+static void montar_linhas_ajustadas(const char *texto, int largura, int reserva,
+ linhas_ajustadas *out) {
+ out->total = 0;
+ const char *parte = texto;
+ for (;;) {
+ const char *fim_parte = strchr(parte, '\n');
+ if (!fim_parte) fim_parte = parte + strlen(parte);
+ int ultima_parte = (*fim_parte == '\0');
+ ajuste_nova_linha(out);
+ int col = 0;
+ const char *item = parte;
+ const size_t tam_sep = strlen(AJUSTE_SEPARADOR);
+ while (item < fim_parte) {
+ const char *fim_item = strstr(item, AJUSTE_SEPARADOR);
+ if (!fim_item || fim_item > fim_parte) fim_item = fim_parte;
+ int ultimo_item = ultima_parte && (fim_item == fim_parte);
+ int li = largura_trecho(item, (size_t)(fim_item - item));
+ int extra = ultimo_item ? reserva : 0;
+ if (col > 0 && col + (int)tam_sep + li + extra <= largura) {
+ ajuste_anexar(out, AJUSTE_SEPARADOR, tam_sep);
+ ajuste_anexar(out, item, (size_t)(fim_item - item));
+ col += (int)tam_sep + li;
+ } else {
+ if (col > 0) {
+ ajuste_nova_linha(out);
+ col = 0;
+ }
+ if (li + extra <= largura) {
+ ajuste_anexar(out, item, (size_t)(fim_item - item));
+ col = li;
+ } else {
+ ajuste_por_palavras(out, item, (size_t)(fim_item - item),
+ largura, extra, &col);
+ }
+ }
+ item = (fim_item < fim_parte) ? fim_item + tam_sep : fim_parte;
+ }
+ if (ultima_parte) break;
+ parte = fim_parte + 1;
+ }
+}
+
+/* Imprime texto alinhado à esquerda na coluna 'margem'.
+ * longo: versão normal (usada se couber inteira numa linha);
+ * curto: versão para tela estreita ('\n' = quebra preferida); NULL = a longa;
+ * reserva: colunas guardadas no fim da última linha (cursor de um pedido);
+ * nl_final: 1 = termina com '\n'; 0 = cursor fica no fim da última linha;
+ * imprimir: 0 = só conta as linhas (usado na conta da altura da página).
+ * Retorna o número de linhas usadas. */
+int imprimir_ajustado(int margem, const char *longo, const char *curto,
+ int reserva, int nl_final, int imprimir) {
+ int largura = colunas_terminal() - margem;
+ if (largura < 10) largura = 10;
+ linhas_ajustadas L;
+ if (comprimento_visivel_utf8(longo) + reserva <= largura) {
+ L.total = 1;
+ snprintf(L.linha[0], AJUSTE_MAX_BYTES, "%s", longo);
+ } else {
+ montar_linhas_ajustadas(curto ? curto : longo, largura, reserva, &L);
+ }
+ if (imprimir) {
+ for (int i = 0; i < L.total; i++) {
+ imprimir_espacos(margem);
+ printf("%s", L.linha[i]);
+ if (i + 1 < L.total || nl_final) putchar('\n');
+ }
+ }
+ return L.total;
+}
+
+/* Imprime texto centralizado na página, com a mesma regra de versão curta.
+ * Cabe se não passar da largura da página nem das colunas do terminal. */
+int imprimir_centralizada_ajustada(const char *longo, const char *curto) {
+ int largura = LARGURA_PAGINA;
+ int livre = colunas_terminal() - calcular_margem_esquerda(largura);
+ if (livre < largura) largura = (livre < 10) ? 10 : livre;
+ linhas_ajustadas L;
+ if (comprimento_visivel_utf8(longo) <= largura) {
+ L.total = 1;
+ snprintf(L.linha[0], AJUSTE_MAX_BYTES, "%s", longo);
+ } else {
+ montar_linhas_ajustadas(curto ? curto : longo, largura, 0, &L);
+ }
+ for (int i = 0; i < L.total; i++) {
+ imprimir_linha_centralizada(L.linha[i], LARGURA_PAGINA);
+ }
+ return L.total;
+}
+
 /* Mostra "[Pressione ENTER...]" e espera. Retorna 0 se a tela girou antes do
- * ENTER (o fim do capítulo usa isso para redesenhar a última página). */
+ * ENTER (o fim do capítulo usa isso para redesenhar a última página).
+ * 28/11/2026: em tela estreita (menos de ~43 colunas) usa "[ENTER] Voltar
+ * ao menu", para o pedido não quebrar na borda. */
 int pausar_tela_ou_redimensionar(void) {
  int margem = calcular_margem_esquerda(LARGURA_PAGINA);
- printf("\n");
- imprimir_espacos(margem);
- printf("%s[Pressione ENTER para voltar ao menu...]%s", COR_DIM, COR_RESET);
+ printf("\n%s", COR_DIM);
+ imprimir_ajustado(margem, "[Pressione ENTER para voltar ao menu...]",
+ "[ENTER] Voltar ao menu", 1, 0, 1);
+ printf("%s", COR_RESET);
  fflush(stdout);
  char tmp[32];
  return ler_linha_entrada(tmp, sizeof(tmp));
@@ -268,20 +452,48 @@ void exibir_data_hora(void) {
  tm.tm_hour,
  tm.tm_min);
 
+ /* 28/11/2026: em tela estreita a data e a hora ficam em duas linhas
+  * (a linha inteira tem até 42 colunas e não cabia em 40). */
+ char data_e_hora[128];
+ snprintf(data_e_hora, sizeof(data_e_hora), "%s, %02d de %s de %d\n%02d:%02d",
+ dias_semana[tm.tm_wday],
+ tm.tm_mday,
+ meses[tm.tm_mon],
+ tm.tm_year + 1900,
+ tm.tm_hour,
+ tm.tm_min);
+
  printf("%s", COR_DIM);
- imprimir_linha_centralizada(cabecalho, LARGURA_PAGINA);
+ imprimir_centralizada_ajustada(cabecalho, data_e_hora);
  printf("%s", COR_RESET);
 }
 
-void imprimir_coluna(int numero, const char *texto) {
+/* Um livro da grade: " NN - Nome". 28/11/2026: só completa com espaços até
+ * 20 colunas quando vem outra coluna depois ('preencher' = 1); antes, o
+ * preenchimento da última coluna passava da borda (81 de 80 colunas) e
+ * gerava uma linha extra. */
+void imprimir_coluna(int numero, const char *texto, int preencher) {
  int tamanho_visivel = comprimento_visivel_utf8(texto);
 
  printf(" %2d - %s", numero, texto);
 
+ if (!preencher) return;
  int espacos = 20 - tamanho_visivel;
  for (int j = 0; j < espacos; j++) {
  printf(" ");
  }
+}
+
+/* Largura real da grade com 'ncols' colunas (26 por coluna, a última sem
+ * preenchimento): escolhe o número de colunas que cabe na tela (28/11/2026). */
+int largura_grade_livros(int base, int total_livros, int ncols) {
+ int maior = 0;
+ for (int i = 0; i < total_livros; i++) {
+ int pos = i % ncols;
+ int w = pos * 26 + 6 + comprimento_visivel_utf8(bk_livro_nome(base + i));
+ if (w > maior) maior = w;
+ }
+ return maior;
 }
 
 
@@ -319,12 +531,25 @@ int verificar_pausa_pagina(int *linhas_na_pagina, int *modo_continuo) {
  obter_dimensoes_terminal(&cols, &rows);
  int limite_linhas = (rows > 8) ? (rows - 5) : 18;
 
- if (*linhas_na_pagina >= limite_linhas) {
+ /* Pausa da página (28/11/2026): a linha inteira tem 68 colunas. Se não
+  * cabe (celular em retrato), usa "[T] Capítulo inteiro" e divide nos '|':
+  * "[ENTER] Próxima página  |  [T] Capítulo inteiro" / "[0] Voltar:"
+  * (ou três linhas em ~40 colunas). O cursor fica no fim da última linha.
+  * Cada linha a mais da pausa é tirada do limite, para a página não passar
+  * da altura da tela. */
+ const char *pausa_longa =
+ "[ENTER] Próxima página  |  [T] Ler capítulo inteiro  |  [0] Voltar:";
+ const char *pausa_curta =
+ "[ENTER] Próxima página  |  [T] Capítulo inteiro  |  [0] Voltar:";
  int margem = calcular_margem_esquerda(LARGURA_PAGINA);
+ int linhas_pausa = imprimir_ajustado(margem, pausa_longa, pausa_curta, 2, 0, 0);
+ limite_linhas -= (linhas_pausa - 1);
+
+ if (*linhas_na_pagina >= limite_linhas) {
  imprimir_separador(LARGURA_PAGINA, '-');
- imprimir_espacos(margem);
- printf("%s[ENTER] Próxima página  |  [T] Ler capítulo inteiro  |  [0] Voltar: %s",
- COR_DIM, COR_RESET);
+ printf("%s", COR_DIM);
+ imprimir_ajustado(margem, pausa_longa, pausa_curta, 2, 0, 1);
+ printf(" %s", COR_RESET);
  fflush(stdout);
 
  char resp[32];
@@ -392,10 +617,15 @@ void imprimir_verso_formatado(const char *versiculo_num, const char *texto, int 
 }
 
 void imprimir_subtitulo_formatado(const char *texto, int *linhas_impressas) {
+ /* 28/11/2026: o subtítulo longo é quebrado entre palavras na largura da
+  * tela (antes passava da borda) e cada linha a mais entra na contagem. */
  int margem = calcular_margem_esquerda(LARGURA_PAGINA);
- imprimir_espacos(margem);
- printf("%s%s(%s)%s\n\n", COR_TITULO, COR_ITALICO, texto, COR_RESET);
- (*linhas_impressas) += 2;
+ char subtitulo[AJUSTE_MAX_BYTES];
+ snprintf(subtitulo, sizeof(subtitulo), "(%s)", texto);
+ printf("%s%s", COR_TITULO, COR_ITALICO);
+ int n = imprimir_ajustado(margem, subtitulo, NULL, 0, 0, 1);
+ printf("%s\n\n", COR_RESET);
+ (*linhas_impressas) += n + 1;
 }
 
 /* Retorna 1 se o arquivo não foi encontrado (main pede ENTER), ou 0 nos demais
@@ -407,9 +637,10 @@ int ler_capitulo(const char *nome_livro, const char *pasta_livro, int capitulo) 
 
  if (ficheiro == NULL) {
  int margem = calcular_margem_esquerda(LARGURA_PAGINA);
+ char erro[300];
+ snprintf(erro, sizeof(erro), "(Erro: Não foi possível encontrar o arquivo '%s'.)", caminho_ficheiro);
  printf("\n");
- imprimir_espacos(margem);
- printf("(Erro: Não foi possível encontrar o arquivo '%s'.)\n", caminho_ficheiro);
+ imprimir_ajustado(margem, erro, NULL, 0, 1, 1); /* quebra entre palavras (28/11/2026) */
  return 1;
  }
 
@@ -427,17 +658,24 @@ reiniciar_leitura:
  snprintf(cabecalho, sizeof(cabecalho),
  continuacao ? "%s — Capítulo %d (continuação)" : "%s — Capítulo %d",
  nome_livro, capitulo);
+ /* Tela estreita (28/11/2026): "(continuação)" vai para a linha de baixo
+  * (ex.: "1 Tessalonicenses — Capítulo 5 (continuação)" tem 44 colunas). */
+ char cabecalho_curto[160];
+ snprintf(cabecalho_curto, sizeof(cabecalho_curto),
+ continuacao ? "%s — Capítulo %d\n(continuação)" : "%s —\nCapítulo %d",
+ nome_livro, capitulo);
 
  imprimir_separador(LARGURA_PAGINA, '=');
  printf("%s", COR_TITULO);
- imprimir_linha_centralizada(cabecalho, LARGURA_PAGINA);
+ int linhas_cabecalho = imprimir_centralizada_ajustada(cabecalho, cabecalho_curto);
  printf("%s", COR_RESET);
  imprimir_separador(LARGURA_PAGINA, '=');
  printf("\n");
 
  char linha[MAX_LINHA];
  char texto_limpo[MAX_LINHA];
- int linhas_na_pagina = 4;
+ /* separadores + linha vazia + linhas do título (que podem ser duas) */
+ int linhas_na_pagina = 3 + linhas_cabecalho;
  long pos_linha = ftell(ficheiro); /* início da linha que vai ser lida */
 
  for (; fgets(linha, sizeof(linha), ficheiro) != NULL; pos_linha = ftell(ficheiro)) {
@@ -524,6 +762,9 @@ reiniciar_leitura:
  *    (retrato) ela é dividida em duas linhas para não quebrar no meio.
  *    Ao girar a tela (SIGWINCH), o menu, a lista de livros e o pedido do
  *    capítulo são redesenhados na hora, na nova largura.
+ *    28/11/2026: título, linha da atualização, dica do zoom, pedido do
+ *    capítulo e avisos usam a seção 2b (versão curta ou duas linhas quando
+ *    não cabem na tela), e a grade de livros perde uma coluna se não couber.
  *    Por quê: uma única fonte para nomes, pastas e capítulos (o kernel).
  *    Data: 28/11/2026.
  *    Fonte: motor.biblia.c original deste repositório + kernel/.
@@ -543,11 +784,18 @@ void desenhar_lista_livros(int opcao_principal, int base, int total_livros) {
  printf("\n");
 
  int cols_grade = (LARGURA_PAGINA >= 72) ? 3 : ((LARGURA_PAGINA >= 46) ? 2 : 1);
+ /* 28/11/2026: confere a largura real da grade; se não cabe com a margem,
+  * usa uma coluna a menos (nenhum nome fica cortado na borda). */
+ while (cols_grade > 1 &&
+        margem + largura_grade_livros(base, total_livros, cols_grade) > colunas_terminal()) {
+   cols_grade--;
+ }
  for (int i = 0; i < total_livros; i++) {
    if (i % cols_grade == 0) {
      imprimir_espacos(margem);
    }
-   imprimir_coluna(i + 1, bk_livro_nome(base + i));
+   int ultima_da_linha = ((i + 1) % cols_grade == 0) || (i + 1 == total_livros);
+   imprimir_coluna(i + 1, bk_livro_nome(base + i), !ultima_da_linha);
    if ((i + 1) % cols_grade == 0) {
      printf("\n");
    }
@@ -594,12 +842,17 @@ int main(void) {
 
  imprimir_separador(LARGURA_PAGINA, '=');
  printf("%s", COR_TITULO);
- imprimir_linha_centralizada("BÍBLIA DIGITAL ALMEIDA 1911 EM PT-BR (DOMÍNIO PÚBLICO)", LARGURA_PAGINA);
- imprimir_linha_centralizada("Atualização Ortográfica e Gramatical realizada em 11/2026", LARGURA_PAGINA);
+ /* Tela estreita (28/11/2026): título (54 colunas) e linha da atualização
+  * (57 colunas) passam a duas linhas quando não cabem na página. */
+ imprimir_centralizada_ajustada("BÍBLIA DIGITAL ALMEIDA 1911 EM PT-BR (DOMÍNIO PÚBLICO)",
+ "BÍBLIA DIGITAL ALMEIDA 1911\nEM PT-BR (DOMÍNIO PÚBLICO)");
+ imprimir_centralizada_ajustada("Atualização Ortográfica e Gramatical realizada em 11/2026",
+ "Atualização Ortográfica e Gramatical\nrealizada em 11/2026");
  printf("%s%s", COR_RESET, COR_DIM);
  imprimir_linha_centralizada("Motor C (ARM64) — Termux", LARGURA_PAGINA);
  imprimir_linha_centralizada("Autor: Romulo CSR", LARGURA_PAGINA);
- imprimir_linha_centralizada("Download free: github.com/RomuloCSR", LARGURA_PAGINA);
+ imprimir_centralizada_ajustada("Download free: github.com/RomuloCSR",
+ "Download free:\ngithub.com/RomuloCSR");
  if (LARGURA_PAGINA >= 50) {
    imprimir_linha_centralizada("Doação espontânea para a obra via PIX: 21980934118", LARGURA_PAGINA);
  } else {
@@ -614,7 +867,12 @@ int main(void) {
  imprimir_espacos(margem + 4); printf("1 - Antigo Testamento\n");
  imprimir_espacos(margem + 4); printf("2 - Novo Testamento\n");
  imprimir_espacos(margem + 4); printf("3 - Sair\n\n");
- imprimir_espacos(margem + 4); printf("%sZoom da fonte: movimento de pinça na tela (dois dedos)%s\n\n", COR_DIM, COR_RESET);
+ /* Dica do zoom (28/11/2026): a linha inteira tem 54 colunas e era cortada
+  * na borda do celular em retrato; em tela estreita usa a versão curta. */
+ printf("%s", COR_DIM);
+ imprimir_ajustado(margem + 4, "Zoom da fonte: movimento de pinça na tela (dois dedos)",
+ "Zoom: pinça com dois dedos na tela", 0, 1, 1);
+ printf("%s\n", COR_RESET);
  imprimir_espacos(margem + 4); printf("Escolha uma opção: ");
  fflush(stdout);
 
@@ -651,10 +909,16 @@ int main(void) {
 
  int status_cap;
  for (;;) {
- printf("\n");
- imprimir_espacos(margem);
- printf("%s selecionado. Digite o capítulo (1 a %d): ",
+ /* Pedido do capítulo (28/11/2026): até 58 colunas (1 Tessalonicenses);
+  * em tela estreita vai em duas linhas, com o cursor no fim da segunda. */
+ char pedido[160], pedido_curto[160];
+ snprintf(pedido, sizeof(pedido), "%s selecionado. Digite o capítulo (1 a %d):",
  bk_livro_nome(base + opcao_livro - 1), total_do_livro);
+ snprintf(pedido_curto, sizeof(pedido_curto), "%s selecionado.\nDigite o capítulo (1 a %d):",
+ bk_livro_nome(base + opcao_livro - 1), total_do_livro);
+ printf("\n");
+ imprimir_ajustado(margem, pedido, pedido_curto, 4, 0, 1);
+ printf(" ");
  fflush(stdout);
 
  status_cap = ler_inteiro_seguro(&opcao_capitulo);
@@ -680,10 +944,15 @@ int main(void) {
  pausar_tela();
  }
  } else {
- printf("\n");
- imprimir_espacos(margem);
- printf("Capítulo inválido! O livro de %s possui capítulos de 1 a %d.\n",
+ /* Mensagem de capítulo inválido: em tela estreita, duas linhas
+  * (quebra entre palavras se ainda não couber) - 28/11/2026. */
+ char aviso[200], aviso_curto[200];
+ snprintf(aviso, sizeof(aviso), "Capítulo inválido! O livro de %s possui capítulos de 1 a %d.",
  bk_livro_nome(base + opcao_livro - 1), total_do_livro);
+ snprintf(aviso_curto, sizeof(aviso_curto), "Capítulo inválido!\n%s: capítulos de 1 a %d.",
+ bk_livro_nome(base + opcao_livro - 1), total_do_livro);
+ printf("\n");
+ imprimir_ajustado(margem, aviso, aviso_curto, 0, 1, 1);
  pausar_tela();
  }
  } else if (opcao_livro != 0) {
