@@ -1,0 +1,3 @@
+# Os arquivos .inc do motor sao codigo C (05/12/2026).
+# Por que: sem esta linha o GitHub mostra a linguagem como Pawn.
+*.inc linguist-language=C
